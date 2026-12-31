@@ -12,6 +12,23 @@
             margin: 0;
         }
 
+        /* Shown until the first load finishes */
+        #spinner {
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            width: 48px;
+            height: 48px;
+            margin: -30px 0 0 -30px;
+            border: 6px solid rgba(0, 0, 0, 0.15);
+            border-top-color: #1e90ff;
+            border-radius: 50%;
+            z-index: 1000; /* above the map's own layers and controls */
+            pointer-events: none;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+
         /* Legend */
         .legend {
             padding: 6px 8px;
@@ -65,6 +82,7 @@
 </head>
 <body>
     <div id="map"></div>
+    <div id="spinner" role="status" aria-label="Loading alerts"></div>
     <script>
         // The contiguous US: state codes and their FIPS prefixes.
         const STATES = {
@@ -555,7 +573,7 @@
         });
 
         legend.getContainer().textContent = "Loading alerts…";
-        refresh();
+        refresh().finally(() => document.getElementById("spinner").remove());
         setInterval(() => {
             refresh();
             radar.redraw();
