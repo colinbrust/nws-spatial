@@ -3,234 +3,563 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Montana Weather Alerts</title>
-    <!-- Include Leaflet CSS and JS -->
-    <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
-    <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
-    <script src="https://unpkg.com/flatgeobuf@3.22.0/dist/flatgeobuf-geojson.min.js"></script>
-    <script src="./leaflet-event-forwarder.js"></script>
+    <title>US Weather Alerts</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <style>
-        /*Setup*/
-        html,
-        body {
-            padding: 0;
+        html, body, #map {
+            height: 100%;
             margin: 0;
         }
-        html,
-        body,
-        #mapid {
-            height: 100%;
-            width: 100%;
-        }
 
-        /*Legend specific*/
+        /* Legend */
         .legend {
             padding: 6px 8px;
             font: 14px Arial, Helvetica, sans-serif;
-            background: white;
             background: rgba(255, 255, 255, 0.8);
-            /*box-shadow: 0 0 15px rgba(0, 0, 0, 0.2);*/
-            /*border-radius: 5px;*/
-            line-height: 24px;
+            line-height: 20px;
             color: #555;
+            max-width: 260px;
+            max-height: 60vh;
+            overflow-y: auto;
         }
         .legend h4 {
             text-align: center;
             font-size: 16px;
             margin: 2px 12px 8px;
-            color: #777;
         }
-
-        .legend span {
-            position: relative;
-            bottom: 3px;
-        }
-
         .legend i {
-            width: 18px;
-            height: 18px;
+            width: 14px;
+            height: 14px;
             float: left;
-            margin: 0 8px 0 0;
-            opacity: 0.7;
+            margin: 3px 8px 0 0;
+            opacity: 0.7; /* matches the alerts pane */
         }
+        .legend .updated { font-size: 11px; }
+        .legend .error { color: #b00020; line-height: 18px; }
 
-        .legend i.icon {
-            background-size: 18px;
-            background-color: rgba(255, 255, 255, 1);
+        /* Alert popup */
+        .tabs {
+            display: flex;
+            flex-wrap: wrap;
+            margin-right: 16px;
+            border: 1px solid #ccc;
+            background: #f1f1f1;
         }
+        .tabs button {
+            border: none;
+            background: none;
+            cursor: pointer;
+            padding: 8px 12px;
+        }
+        .tabs button:hover { background: #ddd; }
+        .tabs button.active { background: #ccc; }
+        .alert {
+            max-height: 300px;
+            overflow-y: auto;
+            overflow-wrap: anywhere;
+        }
+        .alert p, .alert li { white-space: pre-line; }
+        .alert ul { padding-left: 18px; }
     </style>
 </head>
 <body>
-    <!-- Create a container for the map -->
-    <div id="map" style="height: 100vh;"></div>
+    <div id="map"></div>
     <script>
+        // The contiguous US: state codes and their FIPS prefixes.
+        const STATES = {
+            AL: "01", AZ: "04", AR: "05", CA: "06", CO: "08", CT: "09", DE: "10",
+            DC: "11", FL: "12", GA: "13", ID: "16", IL: "17", IN: "18", IA: "19",
+            KS: "20", KY: "21", LA: "22", ME: "23", MD: "24", MA: "25", MI: "26",
+            MN: "27", MS: "28", MO: "29", MT: "30", NE: "31", NV: "32", NH: "33",
+            NJ: "34", NM: "35", NY: "36", NC: "37", ND: "38", OH: "39", OK: "40",
+            OR: "41", PA: "42", RI: "44", SC: "45", SD: "46", TN: "47", TX: "48",
+            UT: "49", VT: "50", VA: "51", WA: "53", WV: "54", WI: "55", WY: "56",
+        };
+        const REFRESH_MS = 5 * 60 * 1000;
 
-        const colors = {
+        const ALERTS_URL = `https://api.weather.gov/alerts/active?status=actual&area=${Object.keys(STATES)}`;
+        // The NWS API only serves zone shapes one zone at a time, so the shapes come
+        // from the NWS map service, which returns many in one request.
+        const SHAPES_URL = "https://mapservices.weather.noaa.gov/static/rest/services/nws_reference_maps/nws_reference_map/MapServer";
+        const STATES_LAYER = 3;
+        const SHAPES_PER_REQUEST = 250;
+
+        // Areas are keyed like the end of the API's affectedZones URLs, e.g.
+        // "county/MTC029" or "fire/MTZ111". The type matters: fire and forecast zones
+        // reuse each other's IDs. `id` turns the API's ID into the map service's.
+        const zoneType = (label, layer) => ({
+            label,
+            layer,
+            idField: "state_zone",
+            nameField: "name",
+            id: (state, number) => state + number,
+        });
+        const AREA_TYPES = {
+            county: {
+                label: "County Alerts",
+                layer: 2,
+                idField: "fips",
+                nameField: "countyname",
+                id: (state, number) => STATES[state] + number,
+            },
+            forecast: zoneType("Forecast Zone Alerts", 8),
+            fire: zoneType("Fire Weather Zone Alerts", 9),
+        };
+
+        // Every NWS event with its official color, in the official priority order:
+        // where alerts overlap, the one listed first is shown.
+        // Source: https://www.weather.gov/help-map
+        const COLORS = {
+            "Tsunami Warning": "#fd6347",
+            "Tornado Warning": "#ff0000",
+            "Extreme Wind Warning": "#ff8c00",
+            "Severe Thunderstorm Warning": "#ffa500",
+            "Flash Flood Warning": "#8b0000",
+            "Flash Flood Statement": "#8b0000",
+            "Severe Weather Statement": "#00ffff",
+            "Shelter In Place Warning": "#fa8072",
+            "Evacuation Immediate": "#7fff00",
+            "Civil Danger Warning": "#ffb6c1",
+            "Nuclear Power Plant Warning": "#4b0082",
+            "Radiological Hazard Warning": "#4b0082",
+            "Hazardous Materials Warning": "#4b0082",
+            "Fire Warning": "#a0522d",
+            "Civil Emergency Message": "#ffb6c1",
+            "Law Enforcement Warning": "#c0c0c0",
+            "Storm Surge Warning": "#b524f7",
+            "Hurricane Force Wind Warning": "#cd5c5c",
+            "Hurricane Warning": "#dc143c",
+            "Typhoon Warning": "#dc143c",
+            "Special Marine Warning": "#ffa500",
+            "Blizzard Warning": "#ff4500",
+            "Snow Squall Warning": "#c71585",
+            "Ice Storm Warning": "#8b008b",
+            "Heavy Freezing Spray Warning": "#00bfff",
             "Winter Storm Warning": "#ff69b4",
-            "Flood Warning": "#00ff00",
-            "Gale Warning": "#dda0dd",
-            "Winter Weather Advisory": "#7b68ee",
+            "Lake Effect Snow Warning": "#008b8b",
+            "Dust Storm Warning": "#ffe4c4",
+            "Blowing Dust Warning": "#ffe4c4",
+            "High Wind Warning": "#daa520",
+            "Tropical Storm Warning": "#b22222",
+            "Storm Warning": "#9400d3",
+            "Tsunami Advisory": "#d2691e",
+            "Tsunami Watch": "#ff00ff",
             "Avalanche Warning": "#1e90ff",
-            "Wind Chill Advisory": "#afeeee",
+            "Earthquake Warning": "#8b4513",
+            "Volcano Warning": "#2f4f4f",
+            "Ashfall Warning": "#a9a9a9",
+            "Flood Warning": "#00ff00",
+            "Coastal Flood Warning": "#228b22",
+            "Lakeshore Flood Warning": "#228b22",
+            "Ashfall Advisory": "#696969",
+            "High Surf Warning": "#228b22",
+            "Extreme Heat Warning": "#c71585",
+            "Tornado Watch": "#ffff00",
+            "Severe Thunderstorm Watch": "#db7093",
+            "Flash Flood Watch": "#2e8b57",
+            "Gale Warning": "#dda0dd",
+            "Flood Statement": "#00ff00",
+            "Extreme Cold Warning": "#0000ff",
+            "Freeze Warning": "#483d8b",
+            "Red Flag Warning": "#ff1493",
+            "Storm Surge Watch": "#db7ff7",
+            "Hurricane Watch": "#ff00ff",
+            "Hurricane Force Wind Watch": "#9932cc",
+            "Typhoon Watch": "#ff00ff",
+            "Tropical Storm Watch": "#f08080",
+            "Storm Watch": "#ffe4b5",
+            "Tropical Cyclone Local Statement": "#ffe4b5",
+            "Winter Weather Advisory": "#7b68ee",
+            "Avalanche Advisory": "#cd853f",
+            "Cold Weather Advisory": "#afeeee",
+            "Heat Advisory": "#ff7f50",
             "Flood Advisory": "#00ff7f",
             "Coastal Flood Advisory": "#7cfc00",
+            "Lakeshore Flood Advisory": "#7cfc00",
             "High Surf Advisory": "#ba55d3",
-            "Heavy Freezing Spray Warning": "#00bfff",
             "Dense Fog Advisory": "#708090",
+            "Dense Smoke Advisory": "#f0e68c",
             "Small Craft Advisory": "#d8bfd8",
             "Brisk Wind Advisory": "#d8bfd8",
+            "Hazardous Seas Warning": "#d8bfd8",
+            "Dust Advisory": "#bdb76b",
+            "Blowing Dust Advisory": "#bdb76b",
+            "Lake Wind Advisory": "#d2b48c",
             "Wind Advisory": "#d2b48c",
+            "Frost Advisory": "#6495ed",
             "Freezing Fog Advisory": "#008080",
+            "Freezing Spray Advisory": "#00bfff",
+            "Low Water Advisory": "#a52a2a",
+            "Local Area Emergency": "#c0c0c0",
+            "Winter Storm Watch": "#4682b4",
             "Rip Current Statement": "#40e0d0",
             "Beach Hazards Statement": "#40e0d0",
+            "Gale Watch": "#ffc0cb",
+            "Avalanche Watch": "#f4a460",
+            "Hazardous Seas Watch": "#483d8b",
+            "Heavy Freezing Spray Watch": "#bc8f8f",
             "Flood Watch": "#2e8b57",
+            "Coastal Flood Watch": "#66cdaa",
+            "Lakeshore Flood Watch": "#66cdaa",
+            "High Wind Watch": "#b8860b",
+            "Extreme Heat Watch": "#800000",
+            "Extreme Cold Watch": "#5f9ea0",
+            "Freeze Watch": "#00ffff",
+            "Fire Weather Watch": "#ffdead",
+            "Extreme Fire Danger": "#e9967a",
+            "911 Telephone Outage": "#c0c0c0",
+            "Coastal Flood Statement": "#6b8e23",
+            "Lakeshore Flood Statement": "#6b8e23",
             "Special Weather Statement": "#ffe4b5",
-            "Marine Weather Statement": "#ffefd5",
+            "Marine Weather Statement": "#ffdab9",
             "Air Quality Alert": "#808080",
-            "Hydrologic Outlook": "#90ee90"
+            "Air Stagnation Advisory": "#808080",
+            "Hazardous Weather Outlook": "#eee8aa",
+            "Hydrologic Outlook": "#90ee90",
+            "Short Term Forecast": "#98fb98",
+            "Administrative Message": "#c0c0c0",
+            "Test": "#f0ffff",
+            "Child Abduction Emergency": "#ffffff",
+            "Blue Alert": "#ffffff",
+        };
+        const PRIORITY = new Map(Object.keys(COLORS).map((event, i) => [event, i]));
+        const byPriority = (a, b) => (PRIORITY.get(a) ?? Infinity) - (PRIORITY.get(b) ?? Infinity);
+        // An event NWS adds later still needs to show up on the map.
+        const colorOf = event => COLORS[event] || "#333333";
+
+        // ---------- Map ----------
+
+        const map = L.map("map", { doubleClickZoom: false, preferCanvas: true })
+            .fitBounds([[24.5, -125], [49.5, -66.5]]);
+        // OpenStreetMap blocks its tiles when this file is opened straight from disk
+        // (no Referer), so view the page through a web server.
+        L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+            maxZoom: 19,
+            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+        }).addTo(map);
+        const radar = L.tileLayer.wms("https://opengeo.ncep.noaa.gov/geoserver/conus/conus_bref_qcd/ows", {
+            layers: "conus_bref_qcd",
+            format: "image/png",
+            transparent: true,
+            maxZoom: 19,
+            attribution: "Radar: NOAA/NWS",
+        }).addTo(map);
+
+        // Alerts are drawn opaque and the pane as a whole is translucent, so overlapping
+        // alerts show the top one's true color rather than a blend.
+        map.createPane("alerts").style.cssText = "z-index: 410; opacity: 0.7";
+        map.createPane("states").style.cssText = "z-index: 420; pointer-events: none";
+
+        const groups = {};
+        const overlays = {};
+        for (const [type, { label }] of Object.entries(AREA_TYPES)) {
+            overlays[label] = groups[type] = L.layerGroup().addTo(map);
+        }
+        L.control.layers(null, overlays, { collapsed: false }).addTo(map);
+
+        const legend = L.control({ position: "bottomleft" });
+        legend.onAdd = () => {
+            const box = L.DomUtil.create("div", "legend");
+            L.DomEvent.disableClickPropagation(box).disableScrollPropagation(box);
+            return box;
+        };
+        legend.addTo(map);
+
+        // ---------- Data ----------
+
+        async function getJSON(url, options) {
+            const response = await fetch(url, options);
+            if (!response.ok) throw new Error(`${response.status} from ${url}`);
+            const json = await response.json();
+            // The map service reports errors with a 200 status.
+            if (!json.features) throw new Error(`Unexpected response from ${url}`);
+            return json;
         }
 
-        function color_from_event(e) {
-            return colors[e] || "rgba(0, 0, 0, 0)"; 
+        async function queryShapes(layer, params) {
+            // POST, because the list of areas can be too long for a URL.
+            const { features } = await getJSON(`${SHAPES_URL}/${layer}/query`, {
+                method: "POST",
+                body: new URLSearchParams({
+                    outSR: 4326,
+                    geometryPrecision: 3,
+                    maxAllowableOffset: 0.005, // degrees; simplifies the shapes
+                    f: "geojson",
+                    ...params,
+                }),
+            });
+            return features;
         }
-        function add_popup_features(feature, layer) {
-            var popupUrl = 'https://data.climate.umt.edu/website/nws/alert_pages/' + feature.properties.id + '.html';
-            // Function to check if the URL exists
-            function urlExists(url, callback) {
-                var xhr = new XMLHttpRequest();
-                xhr.onreadystatechange = function () {
-                    if (xhr.readyState === 4) {
-                        callback(xhr.status < 400);
-                    }
-                };
-                xhr.open('HEAD', url, true);
-                xhr.send();
+
+        const sqlList = values => values.map(value => `'${value}'`).join(",");
+
+        // Splits "county/MTC029" into its type, state and number. Returns null for
+        // areas this map doesn't cover, such as marine zones and Alaska.
+        function parseKey(key) {
+            const [, type, state, number] = key.match(/^(\w+)\/([A-Z]{2})[CZ](\d{3})$/) || [];
+            return type in AREA_TYPES && state in STATES ? { type, state, number } : null;
+        }
+
+        // Area key -> [{ type, key, name, timeZone, feature }, ...]. An area can span
+        // several features. Kept between refreshes so each shape is downloaded once.
+        const shapes = new Map();
+
+        async function loadShapes(keys) {
+            const wanted = {}; // type -> Map of map service ID -> area key
+            for (const key of keys) {
+                if (shapes.has(key)) continue;
+                const { type, state, number } = parseKey(key);
+                wanted[type] ??= new Map();
+                wanted[type].set(AREA_TYPES[type].id(state, number), key);
             }
+            const requests = [];
+            for (const [type, keyOf] of Object.entries(wanted)) {
+                const ids = [...keyOf.keys()];
+                for (let i = 0; i < ids.length; i += SHAPES_PER_REQUEST) {
+                    requests.push(loadBatch(type, keyOf, ids.slice(i, i + SHAPES_PER_REQUEST)));
+                }
+            }
+            await Promise.all(requests);
+        }
 
-            // Function to add popup if URL exists
-            function addPopup() {
-                urlExists(popupUrl, function (exists) {
-                    if (exists) {
-                        console.log(popupUrl);
-                        // URL exists, add the popup
-                        var popup = '<iframe src="' + popupUrl + '" width="400" height="300"></iframe>';
-                        layer.bindPopup(popup, { maxWidth: 400 });
-                    } 
+        async function loadBatch(type, keyOf, ids) {
+            const { layer, idField, nameField } = AREA_TYPES[type];
+            const features = await queryShapes(layer, {
+                where: `${idField} IN (${sqlList(ids)})`,
+                outFields: `${idField},${nameField},state,time_zone`,
+            });
+            for (const id of ids) shapes.set(keyOf.get(id), []);
+            for (const feature of features) {
+                const { properties } = feature;
+                const key = keyOf.get(properties[idField]);
+                if (!feature.geometry) continue;
+                shapes.get(key).push({
+                    type,
+                    key,
+                    name: `${properties[nameField]}, ${properties.state}`,
+                    timeZone: parseTimeZone(properties.time_zone),
+                    feature,
                 });
             }
-
-            addPopup();
+            const missing = ids.filter(id => !shapes.get(keyOf.get(id)).length);
+            if (missing.length) console.warn(`No ${type} shapes for`, missing);
         }
 
-        var map = L.map('map').setView(new L.LatLng(47, -111), 6);
-        var tiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-                maxZoom: 19,
-                attribution: '&copy; <a href="http://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-            }).addTo(map);
-        
-        map.doubleClickZoom.disable();
-        map.addLayer(
-            new L.tileLayer.wms("https://mesonet.agron.iastate.edu/cgi-bin/wms/nexrad/n0r.cgi", {
-                layers: 'nexrad-n0r',
-                format: 'image/png',
-                transparent: true,
-                attribution: "Weather data &copy; 2015 IEM Nexrad"
-            })
-        );
+        // The map service uses letters such as "M", or "MP" for areas that span two zones.
+        // Undefined means the viewer's own time zone.
+        function parseTimeZone(code) {
+            return {
+                E: "America/New_York",
+                C: "America/Chicago",
+                M: "America/Denver",
+                m: "America/Phoenix", // no daylight saving time
+                P: "America/Los_Angeles",
+            }[code?.match(/[ECMmP]/)?.[0]];
+        }
 
-        const zone_group = L.layerGroup();
-        const county_group = L.layerGroup();
-        const myEventForwarder = new L.eventForwarder({
-            map: map,
-            // events to forward
-            events: {click: true, mousemove: false}
+        // Returns a Map of area key -> alerts affecting that area, highest priority first.
+        async function loadAlerts() {
+            const { features } = await getJSON(ALERTS_URL);
+            const byArea = new Map();
+            for (const { properties } of features) {
+                for (const url of properties.affectedZones) {
+                    const key = url.split("/").slice(-2).join("/");
+                    if (!parseKey(key)) continue;
+                    if (!byArea.has(key)) byArea.set(key, []);
+                    byArea.get(key).push(properties);
+                }
+            }
+            for (const alerts of byArea.values()) alerts.sort((a, b) => byPriority(a.event, b.event));
+            return byArea;
+        }
+
+        // ---------- Rendering ----------
+
+        // Builds DOM nodes; strings are always inserted as text, never parsed as HTML.
+        function el(tag, props = {}, ...children) {
+            const node = Object.assign(document.createElement(tag), props);
+            node.append(...children);
+            return node;
+        }
+
+        function formatTime(iso, timeZone) {
+            if (!iso) return "Not specified";
+            return new Date(iso).toLocaleString("en-US", {
+                weekday: "short", month: "short", day: "numeric",
+                hour: "numeric", minute: "2-digit",
+                timeZone, timeZoneName: "short",
+            });
+        }
+
+        // NWS descriptions are plain text, often as "* WHAT...Heavy snow." bullets.
+        function renderDescription(text) {
+            const out = el("div");
+            for (const block of (text || "").split(/\n\s*\n/)) {
+                if (!block.trim()) continue;
+                const bullet = block.match(/^\s*\*\s*(?:([A-Z][A-Z \/]*)\.\.\.)?([\s\S]*)$/);
+                if (!bullet) {
+                    out.append(el("p", {}, block.trim()));
+                    continue;
+                }
+                if (out.lastChild?.tagName !== "UL") out.append(el("ul"));
+                const item = el("li");
+                if (bullet[1]) item.append(el("b", {}, `${bullet[1]}: `));
+                // Undo hard line wrapping, but keep "- " sub-items on their own lines.
+                item.append(bullet[2].trim().replace(/\n(?!\s*- )/g, " "));
+                out.lastChild.append(item);
+            }
+            return out;
+        }
+
+        function renderAlert({ area, alert }) {
+            const fact = (label, value) => el("li", {}, el("b", {}, `${label}: `), value || "Unknown");
+            const node = el("div", { className: "alert" },
+                el("h3", {}, `${alert.event} in ${area.name}`),
+                el("h4", {}, alert.headline || ""),
+                el("ul", {},
+                    fact("Event Start", formatTime(alert.onset, area.timeZone)),
+                    fact("Event End", formatTime(alert.ends, area.timeZone)),
+                    fact("Event Certainty", alert.certainty),
+                    fact("Event Severity", alert.severity)),
+                el("h4", {}, "Event Description"),
+                renderDescription(alert.description));
+            if (alert.instruction) {
+                node.append(
+                    el("h4", {}, "Event Instructions"),
+                    el("p", {}, alert.instruction.replace(/([^\n])\n(?!\n)/g, "$1 ")));
+            }
+            return node;
+        }
+
+        // One tab per alert.
+        function renderPopup(entries) {
+            const tabs = el("div", { className: "tabs" });
+            const body = el("div");
+            entries.forEach((entry, i) => {
+                const button = el("button", { type: "button" }, entry.alert.event);
+                button.onclick = () => {
+                    for (const tab of tabs.children) tab.classList.toggle("active", tab === button);
+                    body.replaceChildren(renderAlert(entry));
+                };
+                tabs.append(button);
+                if (i === 0) button.onclick();
+            });
+            return el("div", {}, tabs, body);
+        }
+
+        function renderLegend(events, error) {
+            const box = legend.getContainer();
+            box.replaceChildren(el("h4", {}, "Current Alerts"));
+            for (const event of events) {
+                const swatch = el("i");
+                swatch.style.background = colorOf(event);
+                box.append(el("div", {}, swatch, event));
+            }
+            if (error) {
+                box.append(el("div", { className: "error" }, error));
+            } else if (!events.length) {
+                box.append(el("div", {}, "No active alerts"));
+            }
+            if (updatedAt) {
+                box.append(el("div", { className: "updated" }, `Updated ${formatTime(updatedAt)}`));
+            }
+        }
+
+        // ---------- App ----------
+
+        let statesDrawn = false;
+        let alertsByArea = new Map();
+        let shownEvents = [];
+        let updatedAt = null;
+
+        const alertedAreas = () => [...alertsByArea.keys()].flatMap(key => shapes.get(key));
+
+        async function drawStates() {
+            const features = await queryShapes(STATES_LAYER, {
+                where: `state IN (${sqlList(Object.keys(STATES))})`,
+                outFields: "state",
+            });
+            L.geoJSON(features, {
+                pane: "states",
+                interactive: false,
+                style: { color: "black", weight: 1, fill: false },
+            }).addTo(map);
+            statesDrawn = true;
+        }
+
+        function drawAlerts() {
+            Object.values(groups).forEach(group => group.clearLayers());
+            const topEvent = area => alertsByArea.get(area.key)[0].event;
+            // Lowest priority first, so that higher priorities are drawn over it.
+            const areas = alertedAreas().sort((a, b) => byPriority(topEvent(b), topEvent(a)));
+            for (const area of areas) {
+                L.geoJSON(area.feature, {
+                    pane: "alerts",
+                    style: { color: "#555", weight: 0.5, fillColor: colorOf(topEvent(area)), fillOpacity: 1 },
+                }).addTo(groups[area.type]);
+            }
+            const events = areas.flatMap(area => alertsByArea.get(area.key).map(alert => alert.event));
+            shownEvents = [...new Set(events)].sort(byPriority);
+        }
+
+        async function refresh() {
+            // Only decoration, so the alerts shouldn't wait for it or fail with it.
+            if (!statesDrawn) drawStates().catch(console.error);
+            try {
+                const latest = await loadAlerts();
+                await loadShapes(latest.keys());
+                alertsByArea = latest;
+                updatedAt = new Date();
+                drawAlerts();
+                renderLegend(shownEvents);
+            } catch (error) {
+                console.error(error);
+                renderLegend(shownEvents, updatedAt
+                    ? "Couldn't refresh alerts. Showing the last ones loaded."
+                    : "Couldn't load alerts from the National Weather Service.");
+            }
+        }
+
+        // Switching a layer back on puts it on top, so restore the priority order.
+        map.on("overlayadd", drawAlerts);
+
+        // Even-odd ray casting over every ring, so holes and multipolygons work.
+        function contains({ type, coordinates }, { lng, lat }) {
+            let inside = false;
+            for (const ring of type === "Polygon" ? coordinates : coordinates.flat()) {
+                for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+                    const [x1, y1] = ring[i], [x2, y2] = ring[j];
+                    if ((y1 > lat) !== (y2 > lat) && lng < (x2 - x1) * (lat - y1) / (y2 - y1) + x1) {
+                        inside = !inside;
+                    }
+                }
+            }
+            return inside;
+        }
+
+        // Counties and zones overlap, so look up everything under the click instead of
+        // relying on whichever polygon is on top.
+        map.on("click", ({ latlng }) => {
+            const hits = alertedAreas()
+                .filter(area => map.hasLayer(groups[area.type]) && contains(area.feature.geometry, latlng));
+            const entries = [...new Map(hits.map(area => [area.key, area])).values()]
+                .flatMap(area => alertsByArea.get(area.key).map(alert => ({ area, alert })))
+                .sort((a, b) => byPriority(a.alert.event, b.alert.event));
+            if (entries.length) {
+                L.popup({ minWidth: 260, maxWidth: 400 })
+                    .setLatLng(latlng)
+                    .setContent(renderPopup(entries))
+                    .openOn(map);
+            }
         });
 
-            // enable event forwarding
-            myEventForwarder.enable();
-        (async() => {
-
-            let alert_response_county = await fetch("https://data.climate.umt.edu/website/nws/first_alerts_county.json");
-            let alert_coloring_county = await alert_response_county.json();
-
-            let alert_response_zone = await fetch("https://data.climate.umt.edu/website/nws/first_alerts_zone.json");
-            let alert_coloring_zone = await alert_response_zone.json();
-
-            const response = await fetch('https://data.climate.umt.edu/website/nws/mt-zones.fgb');
-
-            const counties = await fetch("https://data.climate.umt.edu/website/nws/mt-counties.fgb");
-            for await (const f of flatgeobuf.deserialize(counties.body)) {
-                L.geoJSON(f, {
-                    style: function(feature) {
-                        return {
-                            fillColor: "rgba(0, 0, 0, 0)",
-                            fillOpacity: 0.9,
-                            color: "black",
-                            weight: 1,
-                        }                        
-                    }
-                }).addTo(map);
-
-                const county_layers = L.geoJSON(f, {
-                    onEachFeature: add_popup_features,
-                    style: function(feature) {
-                        return {
-                            fillColor: color_from_event(alert_coloring_county[feature.properties.id]),
-                            fillOpacity: 0.9,
-                            color: color_from_event(alert_coloring_county[feature.properties.id]),
-                            opacity: 0.9, 
-                            weight: 1,
-                        }
-                    }      
-                });
-
-                county_layers.addTo(county_group)
-            }
-
-            for await (const f of flatgeobuf.deserialize(response.body)) {
-                const zone_layers = L.geoJSON(f, {
-                    onEachFeature: add_popup_features,
-                    style: function(feature) {
-                        return {
-                            fillColor: color_from_event(alert_coloring_zone[feature.properties.id]),
-                            fillOpacity: 0.9,
-                            color: color_from_event(alert_coloring_zone[feature.properties.id]),
-                            opacity: 0.9, 
-                            weight: 1,
-                        }
-                    }      
-                });
-
-                zone_layers.addTo(zone_group)
-            }
-
-
-            var legend = L.control({ position: "bottomleft" });
-            let unqEvents = Array.from(new Set([...Object.values(alert_coloring_county), ...Object.values(alert_coloring_zone)]))
-
-            legend.onAdd = function(map) {
-                var div = L.DomUtil.create("div", "legend");
-                div.innerHTML += "<h4>Current Alerts</h4>"
-                for (const event of unqEvents) {
-                    const color = color_from_event(event);
-                    div.innerHTML += `<i style="background: ${color_from_event(event)}"></i><span>${event}</span><br>`;
-                }
-                return div
-            };
-            legend.addTo(map);
-        })();
-
-        zone_group.addTo(map);
-        county_group.addTo(map);
-        const layerControl = L.control.layers(
-            null, 
-            { 
-                "County Alerts": county_group,
-                "Forecast Zone Alerts": zone_group,
-            },
-            { collapsed: false }
-        ).addTo(map);
+        legend.getContainer().textContent = "Loading alerts…";
+        refresh();
+        setInterval(() => {
+            refresh();
+            radar.redraw();
+        }, REFRESH_MS);
     </script>
 </body>
 </html>
-
